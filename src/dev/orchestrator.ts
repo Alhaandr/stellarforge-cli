@@ -6,14 +6,18 @@ import {
 } from '../output/redaction.js';
 import { TerminalOutput } from '../output/terminal.js';
 import {
+  MAX_REDACTION_PATTERNS,
+  MAX_REDACTION_PATTERN_TOTAL_BYTES,
   buildSafeChildEnvironment,
-  collectRedactableEnvironmentValues,
+  collectEnvironmentRedactionPlan,
+  type EnvironmentRedactionPlan,
 } from './environment.js';
 import type { DevProcessSpec } from './project.js';
 
 interface ManagedStream {
   on(event: 'data', listener: (chunk: Buffer | string) => void): unknown;
   on(event: 'end', listener: () => void): unknown;
+  on(event: 'close', listener: () => void): unknown;
   on(event: 'error', listener: (error: Error) => void): unknown;
   pause(): unknown;
   resume(): unknown;
@@ -116,22 +120,203 @@ function signalChildTree(
 
 const MAX_BUFFERED_LINE_LENGTH = 64 * 1024;
 
-function createEnvironmentValueRedactor(
+interface EnvironmentValueMatcher {
+  readonly redact: (line: string) => string;
+}
+
+interface MatcherNode {
+  readonly children: Map<string, number>;
+  fail: number;
+  outputLength: number;
+}
+
+// Aho-Corasick matcher over unique parent-environment values. Scanning one
+// line is linear in the line length regardless of the number of patterns, so a
+// large environment cannot make each child-output line do one full pass per
+// value.
+function buildEnvironmentValueMatcher(
   values: readonly string[],
-): (line: string) => string {
-  if (values.length === 0) {
-    return (line) => line;
+): EnvironmentValueMatcher {
+  const patterns = [...new Set(values.filter((value) => value.length > 0))];
+
+  if (patterns.length === 0) {
+    return { redact: (line) => line };
   }
 
-  return (line) => {
-    let redacted = line;
+  const nodes: MatcherNode[] = [
+    { children: new Map<string, number>(), fail: 0, outputLength: 0 },
+  ];
 
-    for (const value of values) {
-      redacted = redacted.split(value).join(REDACTED_PLACEHOLDER);
+  for (const pattern of patterns) {
+    let nodeIndex = 0;
+
+    for (let index = 0; index < pattern.length; index += 1) {
+      const char = pattern[index]!;
+      let next = nodes[nodeIndex]!.children.get(char);
+
+      if (next === undefined) {
+        next = nodes.length;
+        nodes.push({
+          children: new Map<string, number>(),
+          fail: 0,
+          outputLength: 0,
+        });
+        nodes[nodeIndex]!.children.set(char, next);
+      }
+
+      nodeIndex = next;
     }
 
-    return redacted;
+    nodes[nodeIndex]!.outputLength = Math.max(
+      nodes[nodeIndex]!.outputLength,
+      pattern.length,
+    );
+  }
+
+  const queue: number[] = [];
+  for (const child of nodes[0]!.children.values()) {
+    queue.push(child);
+  }
+
+  for (let head = 0; head < queue.length; head += 1) {
+    const current = queue[head]!;
+
+    for (const [char, child] of nodes[current]!.children) {
+      let fail = nodes[current]!.fail;
+
+      while (fail !== 0 && !nodes[fail]!.children.has(char)) {
+        fail = nodes[fail]!.fail;
+      }
+
+      const failNext = nodes[fail]!.children.get(char);
+      nodes[child]!.fail =
+        failNext !== undefined && failNext !== child ? failNext : 0;
+      nodes[child]!.outputLength = Math.max(
+        nodes[child]!.outputLength,
+        nodes[nodes[child]!.fail]!.outputLength,
+      );
+      queue.push(child);
+    }
+  }
+
+  const redact = (line: string): string => {
+    if (line.length === 0) {
+      return line;
+    }
+
+    const intervals: Array<[number, number]> = [];
+    let state = 0;
+
+    for (let index = 0; index < line.length; index += 1) {
+      const char = line[index]!;
+
+      while (state !== 0 && !nodes[state]!.children.has(char)) {
+        state = nodes[state]!.fail;
+      }
+
+      state = nodes[state]!.children.get(char) ?? 0;
+      const length = nodes[state]!.outputLength;
+
+      if (length > 0 && index - length + 1 >= 0) {
+        intervals.push([index - length + 1, index + 1]);
+      }
+    }
+
+    if (intervals.length === 0) {
+      return line;
+    }
+
+    intervals.sort((left, right) =>
+      left[0] === right[0] ? left[1] - right[1] : left[0] - right[0],
+    );
+
+    const merged: Array<[number, number]> = [];
+    for (const interval of intervals) {
+      const last = merged[merged.length - 1];
+      if (last === undefined || interval[0] > last[1]) {
+        merged.push([interval[0], interval[1]]);
+      } else if (interval[1] > last[1]) {
+        last[1] = interval[1];
+      }
+    }
+
+    let result = '';
+    let cursor = 0;
+    for (const [start, end] of merged) {
+      if (start > cursor) {
+        result += line.slice(cursor, start);
+      }
+      result += REDACTED_PLACEHOLDER;
+      cursor = end;
+    }
+
+    if (cursor < line.length) {
+      result += line.slice(cursor);
+    }
+
+    return result;
   };
+
+  return { redact };
+}
+
+function isRedactionPlan(
+  input: readonly string[] | NodeJS.ProcessEnv | EnvironmentRedactionPlan,
+): input is EnvironmentRedactionPlan {
+  return (
+    !Array.isArray(input) &&
+    'values' in input &&
+    'failClosed' in input &&
+    'totalBytes' in input
+  );
+}
+
+/**
+ * Creates a bounded redactor for parent-environment values. Input may be a
+ * pre-built redaction plan (preferred), the raw environment, or a pre-collected
+ * pattern array. When the explicit pattern budget is exceeded, a documented
+ * fail-closed policy redacts the whole line.
+ */
+export function createEnvironmentValueRedactor(
+  input: readonly string[] | NodeJS.ProcessEnv | EnvironmentRedactionPlan = [],
+): (line: string) => string {
+  let values: readonly string[];
+  let failClosed: boolean;
+
+  if (isRedactionPlan(input)) {
+    values = input.values;
+    failClosed = input.failClosed;
+  } else if (Array.isArray(input)) {
+    const list = input as readonly string[];
+    const unique = [...new Set(list.filter((value) => value.length > 0))];
+    let totalBytes = 0;
+    let withinBudget = true;
+
+    for (const value of unique) {
+      totalBytes += Buffer.byteLength(value, 'utf8');
+      if (
+        unique.length > MAX_REDACTION_PATTERNS ||
+        totalBytes > MAX_REDACTION_PATTERN_TOTAL_BYTES
+      ) {
+        withinBudget = false;
+        break;
+      }
+    }
+
+    values = withinBudget ? unique : [];
+    failClosed = !withinBudget;
+  } else {
+    const plan = collectEnvironmentRedactionPlan(input as NodeJS.ProcessEnv);
+    values = plan.values;
+    failClosed = plan.failClosed;
+  }
+
+  if (failClosed) {
+    return (line) => (line.length === 0 ? line : REDACTED_PLACEHOLDER);
+  }
+
+  const matcher = buildEnvironmentValueMatcher(values);
+  return (line) => matcher.redact(line);
 }
 
 // Upper bound on complete lines queued for a single child stream while its
@@ -323,7 +508,7 @@ export async function superviseDevProcesses(
   const sourceEnvironment = options.environment ?? process.env;
   const environment = buildSafeChildEnvironment(sourceEnvironment);
   const redactEnvironmentValues = createEnvironmentValueRedactor(
-    collectRedactableEnvironmentValues(sourceEnvironment),
+    collectEnvironmentRedactionPlan(sourceEnvironment),
   );
   const spawnProcess = options.spawnProcess ?? defaultSpawnProcess;
   const signalSource = options.signalSource ?? process;
@@ -519,12 +704,31 @@ export async function superviseDevProcesses(
           completed: false,
         };
 
-        child.stdout.on('data', (chunk) => state.stdoutWriter.write(chunk));
-        child.stdout.on('end', () => {
+        const finishStdout = (): void => {
+          if (state.stdoutDone) {
+            return;
+          }
+
           state.stdoutDone = true;
           state.stdoutWriter.end();
           maybeComplete(state);
-        });
+        };
+        const finishStderr = (): void => {
+          if (state.stderrDone) {
+            return;
+          }
+
+          state.stderrDone = true;
+          state.stderrWriter.end();
+          maybeComplete(state);
+        };
+
+        child.stdout.on('data', (chunk) => state.stdoutWriter.write(chunk));
+        child.stdout.on('end', finishStdout);
+        // A stream can close without emitting 'end' (for example when the
+        // underlying pipe closes early). Treat close as terminal so the
+        // supervisor cannot wait forever.
+        child.stdout.on('close', finishStdout);
         child.stdout.on('error', (error) => {
           // A failed stream can never emit 'end'; mark it done, flush only
           // its own final output (redacted, bounded), and fail the supervisor.
@@ -540,11 +744,8 @@ export async function superviseDevProcesses(
           );
         });
         child.stderr.on('data', (chunk) => state.stderrWriter.write(chunk));
-        child.stderr.on('end', () => {
-          state.stderrDone = true;
-          state.stderrWriter.end();
-          maybeComplete(state);
-        });
+        child.stderr.on('end', finishStderr);
+        child.stderr.on('close', finishStderr);
         child.stderr.on('error', (error) => {
           if (!state.stderrDone) {
             state.stderrDone = true;

@@ -1,5 +1,6 @@
 import {
   closeSync,
+  constants,
   fstatSync,
   lstatSync,
   openSync,
@@ -7,9 +8,11 @@ import {
   type Stats,
 } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { TextDecoder } from 'node:util';
 import { ValidationCliError } from '../errors/errors.js';
 import { GENERATED_MARKER_FILENAME } from '../generator/template-generation.js';
 import { createNpmInvocation } from '../process/npm.js';
+import { assertNoDuplicatePackageJsonKeys } from './package-json-duplicate-keys.js';
 
 export const MAX_PROJECT_ROOT_SEARCH_DEPTH = 8;
 
@@ -167,13 +170,15 @@ function assertRegularPackageJson(metadata: Stats): void {
  * no entry exists; every other non-regular entry is rejected before its
  * contents can be read.
  */
-function inspectPackageJsonEntry(packagePath: string): boolean {
+function inspectPackageJsonMetadata(
+  packagePath: string,
+): Stats | undefined {
   let metadata: Stats;
   try {
     metadata = lstatSync(packagePath);
   } catch (error) {
     if (isAbsentEntryError(error)) {
-      return false;
+      return undefined;
     }
 
     throw new ValidationCliError('package.json could not be inspected.', {
@@ -182,16 +187,16 @@ function inspectPackageJsonEntry(packagePath: string): boolean {
   }
 
   assertRegularPackageJson(metadata);
-  return true;
+  return metadata;
 }
 
 /**
- * Dev and test discovery share this check so an absent manifest stays
- * distinguishable from a present-but-invalid one (a symlink, directory, or
- * other non-regular entry) without either resolver reading it.
+ * Dev, test, and validate discovery share this check so an absent manifest
+ * stays distinguishable from a present-but-invalid one (a symlink, directory,
+ * or other non-regular entry) without reading it.
  */
 export function isPackageJsonMissing(packagePath: string): boolean {
-  return !inspectPackageJsonEntry(packagePath);
+  return inspectPackageJsonMetadata(packagePath) === undefined;
 }
 
 /**
@@ -209,17 +214,28 @@ export function isPackageJsonMissing(packagePath: string): boolean {
  * rejected without loading its contents.
  */
 export function readPackageJsonManifest(packagePath: string): unknown {
-  if (!inspectPackageJsonEntry(packagePath)) {
+  const linkMetadata = inspectPackageJsonMetadata(packagePath);
+
+  if (linkMetadata === undefined) {
     throw new ValidationCliError('package.json could not be read.');
   }
 
   const buffer = Buffer.alloc(MAX_PACKAGE_JSON_BYTES + 1);
+  const noFollow =
+    (constants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0;
   let descriptor: number | undefined;
   let bytesRead = 0;
 
   try {
-    descriptor = openSync(packagePath, 'r');
-    assertRegularPackageJson(fstatSync(descriptor));
+    descriptor = openSync(packagePath, constants.O_RDONLY | noFollow);
+    const opened = fstatSync(descriptor);
+    assertRegularPackageJson(opened);
+
+    if (opened.dev !== linkMetadata.dev || opened.ino !== linkMetadata.ino) {
+      throw new ValidationCliError(
+        'package.json changed while it was being read.',
+      );
+    }
 
     while (bytesRead < buffer.length) {
       const chunk = readSync(
@@ -241,6 +257,12 @@ export function readPackageJsonManifest(packagePath: string): unknown {
       throw error;
     }
 
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw new ValidationCliError(
+        'package.json must be a regular project file, not a symbolic link.',
+      );
+    }
+
     throw new ValidationCliError('package.json could not be read.', {
       cause: error,
     });
@@ -254,8 +276,21 @@ export function readPackageJsonManifest(packagePath: string): unknown {
     throw new ValidationCliError(packageJsonTooLargeMessage());
   }
 
+  let text: string;
   try {
-    return JSON.parse(buffer.toString('utf8', 0, bytesRead));
+    text = new TextDecoder('utf-8', { fatal: true }).decode(
+      buffer.subarray(0, bytesRead),
+    );
+  } catch (error) {
+    throw new ValidationCliError('package.json is not valid UTF-8.', {
+      cause: error,
+    });
+  }
+
+  assertNoDuplicatePackageJsonKeys(text);
+
+  try {
+    return JSON.parse(text);
   } catch (error) {
     throw new ValidationCliError('package.json is not valid JSON.', {
       cause: error,

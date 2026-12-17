@@ -1,6 +1,7 @@
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { createDevCommand } from '../src/commands/dev.js';
 import { ValidationCliError } from '../src/errors/errors.js';
 import { createNpmInvocation } from '../src/process/npm.js';
 import {
@@ -11,9 +12,20 @@ import {
   resolveProjectRoot,
 } from '../src/dev/project.js';
 import {
+  createCapturedTerminalOutput,
   createTempDirectoryFixture,
   withTempDirectory,
 } from './helpers/index.js';
+
+function packageJsonWithBytes(bytes: readonly number[]): Buffer {
+  return Buffer.concat([
+    Buffer.from(
+      '{"name":"demo","scripts":{"dev":"node dev.js"},"note":"',
+    ),
+    Buffer.from(bytes),
+    Buffer.from('"}'),
+  ]);
+}
 
 function canCreateSymlink(): boolean {
   const fixture = createTempDirectoryFixture();
@@ -363,4 +375,89 @@ describe('development project plan', () => {
         expect(message).not.toContain(target);
       }),
   );
+
+  it.each([
+    ['malformed leading byte', [0xff]],
+    ['malformed continuation byte', [0x80]],
+    ['truncated multi-byte sequence', [0xe2, 0x82]],
+  ])('rejects package.json with %s before selecting scripts', (_name, bytes) =>
+    withTempDirectory((root) => {
+      writeFileSync(join(root, 'package.json'), packageJsonWithBytes(bytes));
+
+      const message = captureValidationMessage(() =>
+        resolveDevProcessPlan(root),
+      );
+      expect(message).toContain('package.json is not valid UTF-8');
+      expect(message).not.toContain(root);
+      expect(message).not.toContain('node dev.js');
+    }),
+  );
+
+  it.each([
+    [
+      'top-level duplicate',
+      '{"name":"demo","name":"other","scripts":{"dev":"node dev.js"}}',
+    ],
+    [
+      'repeated scripts',
+      '{"name":"demo","scripts":{"dev":"node a.js"},"scripts":{"dev":"node b.js"}}',
+    ],
+    [
+      'repeated dev',
+      '{"name":"demo","scripts":{"dev":"node a.js","dev":"node b.js"}}',
+    ],
+    [
+      'nested duplicate',
+      '{"name":"demo","scripts":{"dev":"node dev.js"},"extra":{"a":1,"a":2}}',
+    ],
+    [
+      'escaped duplicate key',
+      '{"name":"demo","scripts":{"dev":"node a.js"},"script\\u0073":{"dev":"node b.js"}}',
+    ],
+  ])('rejects %s before selecting scripts', (_name, content) =>
+    withTempDirectory((root) => {
+      writeFileSync(join(root, 'package.json'), content);
+
+      const message = captureValidationMessage(() =>
+        resolveDevProcessPlan(root),
+      );
+      expect(message).toMatch(/duplicate key/);
+      expect(message).not.toContain(root);
+      expect(message).not.toContain('node a.js');
+    }),
+  );
+
+  it('does not spawn a subprocess for duplicate-key or invalid UTF-8 manifests', async () => {
+    const spawnMock = vi.fn();
+    const captured = createCapturedTerminalOutput();
+
+    await withTempDirectory(async (root) => {
+      writeFileSync(join(root, 'package.json'), packageJsonWithBytes([0x80]));
+      const utf8Command = createDevCommand({
+        cwd: () => root,
+        output: captured.output,
+        spawnProcess: spawnMock as never,
+      });
+
+      await expect(utf8Command.parseAsync(['node', 'dev'])).rejects.toThrow(
+        'not valid UTF-8',
+      );
+      expect(spawnMock).not.toHaveBeenCalled();
+
+      writeFileSync(
+        join(root, 'package.json'),
+        '{"name":"demo","scripts":{"dev":"a"},"scripts":{"dev":"b"}}',
+      );
+      const duplicateCommand = createDevCommand({
+        cwd: () => root,
+        output: captured.output,
+        spawnProcess: spawnMock as never,
+      });
+
+      await expect(
+        duplicateCommand.parseAsync(['node', 'dev']),
+      ).rejects.toThrow(/duplicate key/);
+      expect(spawnMock).not.toHaveBeenCalled();
+    });
+  });
 });

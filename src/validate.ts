@@ -33,7 +33,11 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { TextDecoder } from 'node:util';
 import { loadProjectConfig } from './config/project.js';
-import { CliError } from './errors/errors.js';
+import {
+  isPackageJsonMissing,
+  readPackageJsonManifest,
+} from './dev/project.js';
+import { CliError, ValidationCliError } from './errors/errors.js';
 import { boundDiagnosticText } from './diagnostics/bounds.js';
 import type { DiagnosticStatus } from './diagnostics/types.js';
 
@@ -128,14 +132,32 @@ function isFile(path: string): boolean {
   }
 }
 
-function readTextFile(
-  path: string,
-): { ok: true; content: string } | { ok: false } {
-  try {
-    return { ok: true, content: readFileSync(path, 'utf8') };
-  } catch {
-    return { ok: false };
+function stablePackageError(error: unknown): string {
+  const message =
+    error instanceof ValidationCliError
+      ? error.userMessage
+      : 'package.json could not be read';
+  return message.endsWith('.') ? message.slice(0, -1) : message;
+}
+
+function packageErrorRemediation(message: string): string {
+  if (message.includes('not valid UTF-8')) {
+    return 'save package.json as UTF-8, then retry';
   }
+
+  if (message.includes('duplicate key')) {
+    return 'remove the duplicate key from package.json, then retry';
+  }
+
+  if (message.includes('not valid JSON')) {
+    return 'restore valid JSON syntax in package.json, then retry';
+  }
+
+  if (message.includes('JSON object')) {
+    return 'make package.json a single JSON object, then retry';
+  }
+
+  return 'fix the file permissions or restore a valid package.json, then retry';
 }
 
 function checkManifestPresent(root: string): ProjectValidationFinding {
@@ -173,7 +195,7 @@ function checkManifestPresent(root: string): ProjectValidationFinding {
 function checkPackageJsonParseable(root: string): ProjectValidationFinding {
   const path = join(root, 'package.json');
 
-  if (!isFile(path)) {
+  if (isPackageJsonMissing(path)) {
     return finding(
       PROJECT_VALIDATION_CHECK_IDS.packageJsonParseable,
       'package-manifest',
@@ -184,31 +206,19 @@ function checkPackageJsonParseable(root: string): ProjectValidationFinding {
     );
   }
 
-  const read = readTextFile(path);
-  if (!read.ok) {
-    return finding(
-      PROJECT_VALIDATION_CHECK_IDS.packageJsonParseable,
-      'package-manifest',
-      true,
-      'fail',
-      'package.json parseable',
-      'package.json could not be read',
-      'fix the file permissions or restore a valid package.json, then retry',
-    );
-  }
-
   let parsed: unknown;
   try {
-    parsed = JSON.parse(read.content) as unknown;
-  } catch {
+    parsed = readPackageJsonManifest(path);
+  } catch (error) {
+    const message = stablePackageError(error);
     return finding(
       PROJECT_VALIDATION_CHECK_IDS.packageJsonParseable,
       'package-manifest',
       true,
       'fail',
       'package.json parseable',
-      'package.json is not valid JSON',
-      'restore valid JSON syntax in package.json, then retry',
+      message,
+      packageErrorRemediation(message),
     );
   }
 
@@ -249,7 +259,7 @@ function checkPackageJsonParseable(root: string): ProjectValidationFinding {
 function checkPackageJsonScriptsTest(root: string): ProjectValidationFinding {
   const path = join(root, 'package.json');
 
-  if (!isFile(path)) {
+  if (isPackageJsonMissing(path)) {
     return finding(
       PROJECT_VALIDATION_CHECK_IDS.packageJsonScriptsTest,
       'package-manifest',
@@ -260,34 +270,9 @@ function checkPackageJsonScriptsTest(root: string): ProjectValidationFinding {
     );
   }
 
-  const read = readTextFile(path);
-  if (!read.ok) {
-    return finding(
-      PROJECT_VALIDATION_CHECK_IDS.packageJsonScriptsTest,
-      'package-manifest',
-      false,
-      'warn',
-      'scripts.test present',
-      'package.json could not be inspected for a test script; fix the file first',
-    );
-  }
-
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(read.content);
-
-    if (isRecord(parsed) && isRecord(parsed.scripts)) {
-      const script = parsed.scripts.test;
-      if (typeof script === 'string' && script.trim().length > 0) {
-        return finding(
-          PROJECT_VALIDATION_CHECK_IDS.packageJsonScriptsTest,
-          'package-manifest',
-          false,
-          'pass',
-          'scripts.test present',
-          'package.json declares a non-empty test script',
-        );
-      }
-    }
+    parsed = readPackageJsonManifest(path);
   } catch {
     // Defer to the required parseability check for the detailed failure.
     return finding(
@@ -298,6 +283,20 @@ function checkPackageJsonScriptsTest(root: string): ProjectValidationFinding {
       'scripts.test present',
       'package.json could not be inspected for a test script; fix the file first',
     );
+  }
+
+  if (isRecord(parsed) && isRecord(parsed.scripts)) {
+    const script = parsed.scripts.test;
+    if (typeof script === 'string' && script.trim().length > 0) {
+      return finding(
+        PROJECT_VALIDATION_CHECK_IDS.packageJsonScriptsTest,
+        'package-manifest',
+        false,
+        'pass',
+        'scripts.test present',
+        'package.json declares a non-empty test script',
+      );
+    }
   }
 
   return finding(

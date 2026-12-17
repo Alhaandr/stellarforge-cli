@@ -57,6 +57,16 @@ function writeTestManifestOfSize(root: string, size: number): string {
   return content;
 }
 
+function packageJsonWithBytes(bytes: readonly number[]): Buffer {
+  return Buffer.concat([
+    Buffer.from(
+      '{"name":"demo","scripts":{"test":"vitest run"},"note":"',
+    ),
+    Buffer.from(bytes),
+    Buffer.from('"}'),
+  ]);
+}
+
 describe('project test workflow resolution', () => {
   it('resolves a Node.js test script without executing package script text directly', () =>
     withTempDirectory((root) => {
@@ -328,4 +338,89 @@ describe('project test workflow resolution', () => {
         expect(message).not.toContain(target);
       }),
   );
+
+  it.each([
+    ['malformed leading byte', [0xff]],
+    ['malformed continuation byte', [0x80]],
+    ['truncated multi-byte sequence', [0xe2, 0x82]],
+  ])('rejects package.json with %s before selecting the test script', (_name, bytes) =>
+    withTempDirectory((root) => {
+      writeFileSync(join(root, 'package.json'), packageJsonWithBytes(bytes));
+
+      const message = captureValidationMessage(() =>
+        resolveTestProcessPlan(root),
+      );
+      expect(message).toContain('package.json is not valid UTF-8');
+      expect(message).not.toContain(root);
+      expect(message).not.toContain('vitest run');
+    }),
+  );
+
+  it.each([
+    [
+      'top-level duplicate',
+      '{"name":"demo","name":"other","scripts":{"test":"vitest run"}}',
+    ],
+    [
+      'repeated scripts',
+      '{"name":"demo","scripts":{"test":"vitest run"},"scripts":{"test":"other"}}',
+    ],
+    [
+      'repeated test',
+      '{"name":"demo","scripts":{"test":"vitest run","test":"other"}}',
+    ],
+    [
+      'nested duplicate',
+      '{"name":"demo","scripts":{"test":"vitest run"},"extra":{"a":1,"a":2}}',
+    ],
+    [
+      'escaped duplicate key',
+      '{"name":"demo","scripts":{"test":"vitest run"},"script\\u0073":{"test":"other"}}',
+    ],
+  ])('rejects %s before selecting the test script', (_name, content) =>
+    withTempDirectory((root) => {
+      writeFileSync(join(root, 'package.json'), content);
+
+      const message = captureValidationMessage(() =>
+        resolveTestProcessPlan(root),
+      );
+      expect(message).toMatch(/duplicate key/);
+      expect(message).not.toContain(root);
+      expect(message).not.toContain('vitest run');
+    }),
+  );
+
+  it('does not spawn a subprocess for invalid UTF-8 or duplicate keys', async () => {
+    const spawnMock = vi.fn();
+    const captured = createCapturedTerminalOutput();
+
+    await withTempDirectory(async (root) => {
+      writeFileSync(join(root, 'package.json'), packageJsonWithBytes([0x80]));
+      const command = createTestCommand({
+        cwd: () => root,
+        output: captured.output,
+        spawnProcess: spawnMock as never,
+      });
+
+      await expect(command.parseAsync(['node', 'test'])).rejects.toThrow(
+        'not valid UTF-8',
+      );
+      expect(spawnMock).not.toHaveBeenCalled();
+
+      writeFileSync(
+        join(root, 'package.json'),
+        '{"name":"demo","scripts":{"test":"a","test":"b"}}',
+      );
+      const duplicateCommand = createTestCommand({
+        cwd: () => root,
+        output: captured.output,
+        spawnProcess: spawnMock as never,
+      });
+
+      await expect(
+        duplicateCommand.parseAsync(['node', 'test']),
+      ).rejects.toThrow(/duplicate key/);
+      expect(spawnMock).not.toHaveBeenCalled();
+    });
+  });
 });

@@ -195,6 +195,16 @@ describe('local project validation contract (SW-201)', () => {
     );
   }
 
+  function packageJsonWithBytes(bytes: readonly number[]): Buffer {
+    return Buffer.concat([
+      Buffer.from(
+        '{"name":"demo","scripts":{"test":"vitest run"},"note":"',
+      ),
+      Buffer.from(bytes),
+      Buffer.from('"}'),
+    ]);
+  }
+
   it('reports a passing project with stable ids in deterministic order', () =>
     withTempDirectory((root) => {
       writeNodeManifest(root);
@@ -361,6 +371,68 @@ describe('local project validation contract (SW-201)', () => {
       expect(captured.stdoutText()).not.toContain('SENTINEL-SECRET');
       expect(captured.stdoutText()).not.toContain(root);
     }));
+
+  it.each([
+    ['malformed leading byte', [0xff]],
+    ['malformed continuation byte', [0x80]],
+    ['truncated multi-byte sequence', [0xe2, 0x82]],
+  ])('fails for package.json with %s inside a JSON string', (_name, bytes) =>
+    withTempDirectory((root) => {
+      writeFileSync(join(root, 'package.json'), packageJsonWithBytes(bytes));
+      const report = runProjectValidationChecks(root);
+
+      const parseable = report.results.find(
+        (entry) => entry.id === 'project.package-json.parseable',
+      );
+      expect(parseable?.status).toBe('fail');
+      expect(parseable?.message).toBe('package.json is not valid UTF-8');
+      expect(parseable?.message).not.toContain(root);
+      expect(parseable?.message).not.toContain('vitest run');
+      expect(report.summary.requiredFailures).toBe(1);
+    }),
+  );
+
+  it.each([
+    [
+      'top-level duplicate',
+      '{"name":"demo","name":"other","scripts":{"test":"vitest run"}}',
+    ],
+    [
+      'repeated scripts',
+      '{"name":"demo","scripts":{"test":"vitest run"},"scripts":{"test":"other"}}',
+    ],
+    [
+      'repeated test',
+      '{"name":"demo","scripts":{"test":"vitest run","test":"other"}}',
+    ],
+    [
+      'nested duplicate',
+      '{"name":"demo","scripts":{"test":"vitest run"},"extra":{"a":1,"a":2}}',
+    ],
+    [
+      'escaped duplicate key',
+      '{"name":"demo","scripts":{"test":"vitest run"},"script\\u0073":{"test":"other"}}',
+    ],
+  ])('fails validate for %s at any depth', (_name, content) =>
+    withTempDirectory((root) => {
+      writeFileSync(join(root, 'package.json'), content);
+      const report = runProjectValidationChecks(root);
+
+      const parseable = report.results.find(
+        (entry) => entry.id === 'project.package-json.parseable',
+      );
+      expect(parseable?.status).toBe('fail');
+      expect(parseable?.message).toMatch(/duplicate key/);
+      expect(parseable?.message).not.toContain(root);
+      expect(parseable?.message).not.toContain('vitest run');
+      expect(report.summary.requiredFailures).toBe(1);
+
+      const scriptsTest = report.results.find(
+        (entry) => entry.id === 'project.package-json.scripts-test',
+      );
+      expect(scriptsTest?.status).toBe('warn');
+    }),
+  );
 
   it('exits 0 for a valid project and 5 for a required failure', async () =>
     withTempDirectory(async (root) => {
