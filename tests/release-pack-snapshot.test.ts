@@ -20,7 +20,9 @@ const packageJson = JSON.parse(
 
 beforeAll(() => {
   buildCli();
-});
+}, 30_000);
+
+const PACK_COMMAND_TIMEOUT_MS = 30_000;
 
 function runPackDryRun(command?: string, args?: readonly string[]) {
   const cacheDir = join(tmpdir(), 'stellarforge-npm-cache');
@@ -35,6 +37,7 @@ function runPackDryRun(command?: string, args?: readonly string[]) {
       encoding: 'utf8',
       env: { ...process.env, npm_config_cache: cacheDir },
       shell: false,
+      timeout: PACK_COMMAND_TIMEOUT_MS,
     },
   );
   if (result.error || result.status !== 0) {
@@ -53,24 +56,28 @@ function runPackDryRun(command?: string, args?: readonly string[]) {
 
 // SW-110: deterministic snapshot of what `npm pack --dry-run` would publish.
 describe('npm pack content snapshot', () => {
-  it('includes only intended publish artifacts and excludes dev-only paths', () => {
-    const entry = runPackDryRun();
-    const paths = entry.files.map((file) => file.path);
+  it(
+    'includes only intended publish artifacts and excludes dev-only paths',
+    () => {
+      const entry = runPackDryRun();
+      const paths = entry.files.map((file) => file.path);
 
-    expect(paths.some((path) => path.startsWith('dist/'))).toBe(true);
-    expect(paths.some((path) => path.startsWith('templates/'))).toBe(true);
-    expect(paths).toContain('package.json');
+      expect(paths.some((path) => path.startsWith('dist/'))).toBe(true);
+      expect(paths.some((path) => path.startsWith('templates/'))).toBe(true);
+      expect(paths).toContain('package.json');
 
-    for (const path of paths) {
-      expect(path.startsWith('tests/')).toBe(false);
-      expect(path.startsWith('.github/')).toBe(false);
-      const basename = path.split('/').at(-1) ?? '';
-      expect(
-        basename === '.env.example' || !/^\.env(?:\..*)?$/.test(basename),
-      ).toBe(true);
-      expect(path).not.toBe('.npmrc');
-    }
-  });
+      for (const path of paths) {
+        expect(path.startsWith('tests/')).toBe(false);
+        expect(path.startsWith('.github/')).toBe(false);
+        const basename = path.split('/').at(-1) ?? '';
+        expect(
+          basename === '.env.example' || !/^\.env(?:\..*)?$/.test(basename),
+        ).toBe(true);
+        expect(path).not.toBe('.npmrc');
+      }
+    },
+    30_000,
+  );
 
   // SW-145: regression guard for the Smart Contract template publish artifact.
   // Confirms every required source file is present in the published package.
@@ -79,23 +86,27 @@ describe('npm pack content snapshot', () => {
   // .gitignore. npm-packlist always excludes .gitignore files regardless of the
   // package.json files field, so the file was renamed to avoid that exclusion.
   // template-generation.ts maps it back to .gitignore in generated projects.
-  it('includes every required Smart Contract template file (SW-145)', () => {
-    const entry = runPackDryRun();
-    const paths = entry.files.map((file) => file.path);
+  it(
+    'includes every required Smart Contract template file (SW-145)',
+    () => {
+      const entry = runPackDryRun();
+      const paths = entry.files.map((file) => file.path);
 
-    expect(paths).toContain('templates/smart-contract/Cargo.toml');
-    expect(paths).toContain(
-      'templates/smart-contract/contracts/hello/Cargo.toml',
-    );
-    expect(paths).toContain(
-      'templates/smart-contract/contracts/hello/src/lib.rs',
-    );
-    expect(paths).toContain(
-      'templates/smart-contract/contracts/hello/src/test.rs',
-    );
-    expect(paths).toContain('templates/smart-contract/README.md');
-    expect(paths).toContain('templates/smart-contract/gitignore');
-  });
+      expect(paths).toContain('templates/smart-contract/Cargo.toml');
+      expect(paths).toContain(
+        'templates/smart-contract/contracts/hello/Cargo.toml',
+      );
+      expect(paths).toContain(
+        'templates/smart-contract/contracts/hello/src/lib.rs',
+      );
+      expect(paths).toContain(
+        'templates/smart-contract/contracts/hello/src/test.rs',
+      );
+      expect(paths).toContain('templates/smart-contract/README.md');
+      expect(paths).toContain('templates/smart-contract/gitignore');
+    },
+    30_000,
+  );
 });
 
 // SW-197: production builds keep source maps available for local
@@ -142,8 +153,10 @@ describe('source-map and stack-trace publish policy (SW-197)', () => {
 // SW-111: asserts package identity/version on the dry-run artifact itself,
 // and that inspecting it never performs a registry publish.
 describe('release dry-run artifact assertions', () => {
-  it('reports the expected package identity and version, with no publish side effect', () => {
-    const entry = runPackDryRun();
+  it(
+    'reports the expected package identity and version, with no publish side effect',
+    () => {
+      const entry = runPackDryRun();
 
     expect(entry.name).toBe(packageJson.name);
     expect(entry.version).toBe(packageJson.version);
@@ -154,8 +167,10 @@ describe('release dry-run artifact assertions', () => {
         scripts: Record<string, string>;
       }
     ).scripts['release:dry-run'];
-    expect(releaseDryRunScript).toContain('--dry-run');
-  }, 15_000);
+      expect(releaseDryRunScript).toContain('--dry-run');
+    },
+    30_000,
+  );
 
   it('fails actionably when the dry-run command itself is misconfigured', () => {
     expect(() =>

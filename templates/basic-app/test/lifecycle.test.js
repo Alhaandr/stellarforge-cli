@@ -9,15 +9,20 @@ const indexPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 const projectName = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
 ).name;
+const READY_TIMEOUT_MS = 15_000;
 
 async function waitForReady(child, getOutput) {
   await new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       reject(new Error(`Timed out waiting for ready status.\n${getOutput()}`));
-    }, 5000);
+    }, READY_TIMEOUT_MS);
 
     const onData = () => {
-      if (getOutput().includes('status: ready')) {
+      const output = getOutput();
+      if (
+        output.includes('status: ready') &&
+        output.includes(`app: ${projectName}`)
+      ) {
         clearTimeout(timeout);
         child.stdout.off('data', onData);
         resolve();
@@ -40,6 +45,20 @@ async function waitForReady(child, getOutput) {
   });
 }
 
+async function ensureChildExited(child) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+
+  const exited = once(child, 'exit');
+  child.kill('SIGKILL');
+  try {
+    await exited;
+  } catch {
+    // The process already exited or could not be signalled; nothing else to clean.
+  }
+}
+
 test('emits deterministic startup status and shuts down gracefully on SIGTERM', async () => {
   const child = spawn(process.execPath, [indexPath], {
     env: { ...process.env },
@@ -58,27 +77,31 @@ test('emits deterministic startup status and shuts down gracefully on SIGTERM', 
   });
   const getOutput = () => `stdout:\n${stdout}\nstderr:\n${stderr}`;
 
-  await waitForReady(child, getOutput);
+  try {
+    await waitForReady(child, getOutput);
 
-  child.kill('SIGTERM');
-  const [code, signal] = await once(child, 'exit');
+    child.kill('SIGTERM');
+    const [code, signal] = await once(child, 'exit');
 
-  // Windows Node versions differ on whether a signaled child is terminated
-  // directly or reaches the JS signal handler, so accept either observable
-  // outcome while still requiring the graceful status line when it applies.
-  const gracefulTermination = signal === null && code === 0;
-  const signalTermination = code === null && signal === 'SIGTERM';
-  assert.ok(
-    gracefulTermination || signalTermination,
-    `unexpected exit: code=${String(code)} signal=${String(signal)}\n${getOutput()}`,
-  );
-  if (gracefulTermination) {
-    assert.match(stdout, /^status: stopping signal=SIGTERM$/m);
+    // Windows Node versions differ on whether a signaled child is terminated
+    // directly or reaches the JS signal handler, so accept either observable
+    // outcome while still requiring the graceful status line when it applies.
+    const gracefulTermination = signal === null && code === 0;
+    const signalTermination = code === null && signal === 'SIGTERM';
+    assert.ok(
+      gracefulTermination || signalTermination,
+      `unexpected exit: code=${String(code)} signal=${String(signal)}\n${getOutput()}`,
+    );
+    if (gracefulTermination) {
+      assert.match(stdout, /^status: stopping signal=SIGTERM$/m);
+    }
+    assert.match(stdout, /^status: starting$/m);
+    assert.match(stdout, /^status: ready$/m);
+    assert.match(stdout, new RegExp(`^app: ${projectName}$`, 'm'));
+    assert.equal(stderr, '');
+  } finally {
+    await ensureChildExited(child);
   }
-  assert.match(stdout, /^status: starting$/m);
-  assert.match(stdout, /^status: ready$/m);
-  assert.match(stdout, new RegExp(`^app: ${projectName}$`, 'm'));
-  assert.equal(stderr, '');
 });
 
 test('shuts down gracefully on SIGINT', async () => {
@@ -99,21 +122,25 @@ test('shuts down gracefully on SIGINT', async () => {
   });
   const getOutput = () => `stdout:\n${stdout}\nstderr:\n${stderr}`;
 
-  await waitForReady(child, getOutput);
+  try {
+    await waitForReady(child, getOutput);
 
-  child.kill('SIGINT');
-  const [code, signal] = await once(child, 'exit');
+    child.kill('SIGINT');
+    const [code, signal] = await once(child, 'exit');
 
-  const gracefulTermination = signal === null && code === 0;
-  const signalTermination = code === null && signal === 'SIGINT';
-  assert.ok(
-    gracefulTermination || signalTermination,
-    `unexpected exit: code=${String(code)} signal=${String(signal)}\n${getOutput()}`,
-  );
-  if (gracefulTermination) {
-    assert.match(stdout, /^status: stopping signal=SIGINT$/m);
+    const gracefulTermination = signal === null && code === 0;
+    const signalTermination = code === null && signal === 'SIGINT';
+    assert.ok(
+      gracefulTermination || signalTermination,
+      `unexpected exit: code=${String(code)} signal=${String(signal)}\n${getOutput()}`,
+    );
+    if (gracefulTermination) {
+      assert.match(stdout, /^status: stopping signal=SIGINT$/m);
+    }
+    assert.equal(stderr, '');
+  } finally {
+    await ensureChildExited(child);
   }
-  assert.equal(stderr, '');
 });
 
 test('reports actionable startup failure and exits non-zero for invalid configuration', async () => {
@@ -128,10 +155,14 @@ test('reports actionable startup failure and exits non-zero for invalid configur
     stderr += chunk;
   });
 
-  const [code, signal] = await once(child, 'exit');
+  try {
+    const [code, signal] = await once(child, 'exit');
 
-  assert.equal(signal, null);
-  assert.notEqual(code, 0);
-  assert.match(stderr, /^status: failed$/m);
-  assert.match(stderr, /Invalid STELLAR_HORIZON_URL URL\./);
+    assert.equal(signal, null);
+    assert.notEqual(code, 0);
+    assert.match(stderr, /^status: failed$/m);
+    assert.match(stderr, /Invalid STELLAR_HORIZON_URL URL\./);
+  } finally {
+    await ensureChildExited(child);
+  }
 });

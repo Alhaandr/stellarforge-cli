@@ -614,20 +614,29 @@ describe('Windows descendant cleanup fixture (#336)', () => {
         grandchildPid = await waitForMarker(markerPath);
         signals.emit('SIGTERM');
         await running;
+        if (rootPid !== undefined) {
+          await waitForExit(rootPid);
+        }
         await waitForExit(grandchildPid);
       } finally {
-        if (rootPid !== undefined && isProcessAlive(rootPid)) {
-          spawnSync('taskkill.exe', ['/PID', String(rootPid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          });
+        if (rootPid !== undefined) {
+          if (isProcessAlive(rootPid)) {
+            spawnSync('taskkill.exe', ['/PID', String(rootPid), '/T', '/F'], {
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+          }
+          await waitForExit(rootPid).catch(() => undefined);
         }
 
-        if (grandchildPid !== undefined && isProcessAlive(grandchildPid)) {
-          spawnSync('taskkill.exe', ['/PID', String(grandchildPid), '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          });
+        if (grandchildPid !== undefined) {
+          if (isProcessAlive(grandchildPid)) {
+            spawnSync('taskkill.exe', ['/PID', String(grandchildPid), '/F'], {
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+          }
+          await waitForExit(grandchildPid).catch(() => undefined);
         }
       }
     });

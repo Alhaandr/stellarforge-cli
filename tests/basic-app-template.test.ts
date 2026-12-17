@@ -20,6 +20,7 @@ function runNpmScript(projectRoot: string, script: string) {
     cwd: projectRoot,
     encoding: 'utf8',
     shell: false,
+    timeout: 30_000,
   });
 }
 
@@ -53,10 +54,10 @@ describe('Basic App template', () => {
         );
 
         const check = runNpmScript(projectRoot, 'check');
-        expect(check.status, check.stderr).toBe(0);
+        expect(check.status, check.stderr || check.stdout).toBe(0);
 
         const test = runNpmScript(projectRoot, 'test');
-        expect(test.status, test.stderr).toBe(0);
+        expect(test.status, test.stderr || test.stdout).toBe(0);
 
         const generatedReadme = readFileSync(
           join(projectRoot, 'README.md'),
@@ -78,6 +79,6 @@ describe('Basic App template', () => {
         assertNoArbitraryProcessKilling(generatedReadme);
         assertNoAutomaticPortHopping(generatedReadme);
       }),
-    15_000,
+    45_000,
   );
 });

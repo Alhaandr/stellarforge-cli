@@ -27,15 +27,26 @@ export function createTempDirectoryFixture(
         return;
       }
 
-      // Windows can briefly hold generated project files after an npm script
-      // exits. Retry briefly instead of leaking the fixture on EBUSY.
+      // Windows can briefly hold generated project files after a child
+      // process exits (EBUSY/EPERM/EACCES/ENOTEMPTY). Retry instead of leaking
+      // the fixture during parallel test runs.
+      const transientCleanupCodes = new Set([
+        'EBUSY',
+        'EPERM',
+        'EACCES',
+        'ENOTEMPTY',
+      ]);
       for (let attempt = 0; ; attempt += 1) {
         try {
           rmSync(path, { recursive: true, force: true });
           break;
         } catch (error) {
           const code = (error as { code?: string }).code;
-          if (code !== 'EBUSY' || attempt >= 49) {
+          if (
+            code === undefined ||
+            !transientCleanupCodes.has(code) ||
+            attempt >= 99
+          ) {
             throw error;
           }
           const waiter = new Int32Array(new SharedArrayBuffer(4));
